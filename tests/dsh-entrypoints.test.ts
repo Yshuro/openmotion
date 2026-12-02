@@ -34,24 +34,51 @@ test('probe rejects unrelated occupied port with non-OpenMotion service name', a
   });
 });
 
-test('probe gates readiness on /api/health/ready rather than /api/health/live', async () => {
-  await withServer((req, res) => {
-    if (req.url === '/api/health/ready' || req.url === '/api/health') {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, service: 'api', status: 'degraded' }));
-      return;
-    }
+// Same shapes as src/entrypoints/api.ts: only /api/health/live carries `service`.
+function healthServer(ready: boolean): http.RequestListener {
+  return (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
     if (req.url === '/api/health/live') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, service: 'api', status: 'live' }));
-      return;
+      json(200, { ok: true, status: 'live', service: 'api', version: '1.0.0', ts: 1 });
+    } else if (req.url === '/api/health/ready' || req.url === '/api/health') {
+      json(ready ? 200 : 503, {
+        ok: ready,
+        status: ready ? 'ready' : 'not_ready',
+        version: '1.0.0',
+        checks: { postgres: ready, redis: true, storage: true },
+      });
+    } else {
+      json(404, {});
     }
-    res.writeHead(404);
-    res.end();
-  }, async (port) => {
+  };
+}
+
+test('probe recognizes a ready OpenMotion service', async () => {
+  await withServer(healthServer(true), async (port) => {
+    const result = await probe(port);
+    assert.equal(result.kind, 'motion');
+    assert.equal(result.health.ready, true);
+  });
+});
+
+test('probe gates readiness on /api/health/ready rather than /api/health/live', async () => {
+  await withServer(healthServer(false), async (port) => {
     const result = await probe(port);
     assert.equal(result.kind, 'motion');
     assert.equal(result.health.ready, false);
+  });
+});
+
+test('probe does not trust an unrelated service without a live identity', async () => {
+  await withServer((req, res) => {
+    const isReady = req.url === '/api/health/ready';
+    res.writeHead(isReady ? 200 : 404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: isReady, status: 'ready', version: '1.0.0', checks: {} }));
+  }, async (port) => {
+    assert.equal((await probe(port)).kind, 'busy');
   });
 });
 

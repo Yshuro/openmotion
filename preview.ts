@@ -75,54 +75,37 @@ function buildHealth(origin: string, data: Record<string, any>, ready: boolean):
   };
 }
 
+async function fetchHealth(origin: string, healthPath: string): Promise<{ ok: boolean; data: unknown }> {
+  const res = await fetch(`${origin}${healthPath}`, { signal: AbortSignal.timeout(1200) });
+  return { ok: res.ok, data: await res.json().catch(() => null) };
+}
+
 export async function probe(port: number): Promise<Probe> {
   const origin = `http://127.0.0.1:${port}`;
-  // 1. Prefer /api/health/ready so readiness is gated on Postgres/Redis health
-  for (const healthPath of ['/api/health/ready', '/api/health']) {
-    try {
-      const res = await fetch(`${origin}${healthPath}`, { signal: AbortSignal.timeout(1200) });
-      if (res.ok || res.status === 503) {
-        const data = await res.json().catch(() => null);
-        if (!isOpenMotionHealth(data)) {
-          return { kind: 'busy' };
-        }
-        const isReady = res.ok && data.ok !== false;
-        return {
-          kind: 'motion',
-          health: buildHealth(origin, data, isReady),
-        };
-      }
-    } catch (error: any) {
-      const code = error?.cause?.code || error?.code;
-      if (code === 'ECONNREFUSED') return { kind: 'free' };
-      if (code === 'EPERM' || code === 'EACCES') {
-        throw new Error('Local preview permission denied. Please check local execution permissions.');
-      }
-    }
-  }
 
-  // 2. Fallback to /api/health/live only to detect that the port is ours (not ready)
+  // 1. Only /api/health/live names the service, so it decides whether the port is ours.
+  let live: { ok: boolean; data: unknown };
   try {
-    const res = await fetch(`${origin}/api/health/live`, { signal: AbortSignal.timeout(1200) });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (!isOpenMotionHealth(data)) {
-        return { kind: 'busy' };
-      }
-      return {
-        kind: 'motion',
-        health: buildHealth(origin, data, false),
-      };
-    }
+    live = await fetchHealth(origin, '/api/health/live');
   } catch (error: any) {
     const code = error?.cause?.code || error?.code;
     if (code === 'ECONNREFUSED') return { kind: 'free' };
     if (code === 'EPERM' || code === 'EACCES') {
       throw new Error('Local preview permission denied. Please check local execution permissions.');
     }
+    return { kind: 'busy' };
   }
+  if (!live.ok || !isOpenMotionHealth(live.data)) return { kind: 'busy' };
 
-  return { kind: 'busy' };
+  // 2. /api/health/ready reports Postgres/Redis health and carries no service field.
+  let ready = false;
+  try {
+    const report = await fetchHealth(origin, '/api/health/ready');
+    ready = report.ok && (report.data as { ok?: unknown } | null)?.ok === true;
+  } catch {
+    // The service is alive but did not report readiness.
+  }
+  return { kind: 'motion', health: buildHealth(origin, live.data, ready) };
 }
 
 async function launch(port: number, directory: string, _log?: string, background = true): Promise<Started> {
