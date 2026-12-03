@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { probe, openPreview } from '../preview.ts';
+import { probe, openPreview, buildLaunchEnv, launch } from '../preview.ts';
 import { forwardRpc, resetMcpBridgeState } from '../mcp.ts';
 
 async function withServer(
@@ -220,4 +220,52 @@ test('DSH plugin forwards OPENMOTION_TOKEN in mcpClient env', async () => {
     'utf8',
   );
   assert.match(source, /OPENMOTION_TOKEN/);
+});
+
+test('buildLaunchEnv defaults MODEL_GATEWAY_MODE to mock without credentials and honors overrides', () => {
+  const defaultEnv = buildLaunchEnv(4173, '/tmp/motion-data', true, {});
+  assert.equal(defaultEnv.BIND_HOST, '127.0.0.1');
+  assert.equal(defaultEnv.MODEL_GATEWAY_MODE, 'mock');
+
+  const tokenEnv = buildLaunchEnv(4173, '/tmp/motion-data', true, {
+    OPENDESIGN_INTERNAL_API_TOKEN: 'internal-tok',
+  });
+  assert.equal(tokenEnv.MODEL_GATEWAY_MODE, undefined);
+
+  const overrideEnv = buildLaunchEnv(4173, '/tmp/motion-data', true, {
+    MODEL_GATEWAY_MODE: 'opendesign',
+  });
+  assert.equal(overrideEnv.MODEL_GATEWAY_MODE, 'opendesign');
+});
+
+test('launch captures child startup failure output for openPreview diagnostics', async () => {
+  const prevMode = process.env.MODEL_GATEWAY_MODE;
+  const prevToken = process.env.OPENDESIGN_INTERNAL_API_TOKEN;
+  const prevS2s = process.env.OPENDESIGN_S2S_API_KEY;
+  process.env.MODEL_GATEWAY_MODE = 'opendesign';
+  delete process.env.OPENDESIGN_INTERNAL_API_TOKEN;
+  delete process.env.OPENDESIGN_S2S_API_KEY;
+
+  try {
+    await assert.rejects(
+      () =>
+        openPreview(
+          { directory: process.cwd() },
+          {
+            probe: async () => ({ kind: 'free' }),
+            launch: (port, directory) => launch(port, directory, undefined, false),
+            wait: () => new Promise((resolve) => setTimeout(resolve, 100)),
+            attempts: 100,
+          },
+        ),
+      /failed to become ready.*INVALID_CONFIG/s,
+    );
+  } finally {
+    if (prevMode === undefined) delete process.env.MODEL_GATEWAY_MODE;
+    else process.env.MODEL_GATEWAY_MODE = prevMode;
+    if (prevToken === undefined) delete process.env.OPENDESIGN_INTERNAL_API_TOKEN;
+    else process.env.OPENDESIGN_INTERNAL_API_TOKEN = prevToken;
+    if (prevS2s === undefined) delete process.env.OPENDESIGN_S2S_API_KEY;
+    else process.env.OPENDESIGN_S2S_API_KEY = prevS2s;
+  }
 });

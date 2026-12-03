@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import { closeSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { mkdir, writeFile, rename } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './shared/entry.ts';
@@ -108,31 +110,84 @@ export async function probe(port: number): Promise<Probe> {
   return { kind: 'motion', health: buildHealth(origin, live.data, ready) };
 }
 
-async function launch(port: number, directory: string, _log?: string, background = true): Promise<Started> {
+export function buildLaunchEnv(
+  port: number,
+  directory: string,
+  background = true,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const hasGatewayCredential = Boolean(
+    baseEnv.OPENDESIGN_INTERNAL_API_TOKEN?.trim() ||
+    baseEnv.OPENDESIGN_S2S_API_KEY?.trim(),
+  );
+  const explicitGatewayMode = baseEnv.MODEL_GATEWAY_MODE?.trim();
+  const gatewayMode =
+    explicitGatewayMode || (!hasGatewayCredential ? 'mock' : undefined);
+
+  return {
+    DATABASE_URL:
+      baseEnv.DATABASE_URL ||
+      'postgresql://openmotion:openmotion_local_dev@127.0.0.1:5432/openmotion',
+    REDIS_URL: baseEnv.REDIS_URL || 'redis://127.0.0.1:6379',
+    AUTH_MODE: baseEnv.AUTH_MODE || 'dev',
+    BIND_HOST: '127.0.0.1',
+    ...baseEnv,
+    ...(gatewayMode ? { MODEL_GATEWAY_MODE: gatewayMode } : {}),
+    PORT: String(port),
+    MOTION_DATA_DIR: directory,
+    MOTION_HEADLESS: background ? '1' : '0',
+  };
+}
+
+export async function launch(
+  port: number,
+  directory: string,
+  logPath?: string,
+  background = true,
+): Promise<Started> {
   let message = '';
   let closed = false;
 
-  const child = spawn(
-    process.execPath,
-    ['--experimental-strip-types', path.join(pluginRoot, 'server.ts')],
-    {
-      cwd: pluginRoot,
-      detached: background,
-      stdio: 'ignore',
-      env: {
-        DATABASE_URL:
-          process.env.DATABASE_URL ||
-          'postgresql://openmotion:openmotion_local_dev@127.0.0.1:5432/openmotion',
-        REDIS_URL: process.env.REDIS_URL || 'redis://127.0.0.1:6379',
-        AUTH_MODE: process.env.AUTH_MODE || 'dev',
-        BIND_HOST: '127.0.0.1',
-        ...process.env,
-        PORT: String(port),
-        MOTION_DATA_DIR: directory,
-        MOTION_HEADLESS: background ? '1' : '0',
+  const env = buildLaunchEnv(port, directory, background);
+  if (!process.env.MODEL_GATEWAY_MODE?.trim() && env.MODEL_GATEWAY_MODE === 'mock') {
+    process.stderr.write(
+      '[openmotion] No OpenDesign gateway credentials configured; starting local service with MODEL_GATEWAY_MODE=mock.\n',
+    );
+  }
+
+  const ownLog = !logPath;
+  const startupLog =
+    logPath || path.join(os.tmpdir(), `openmotion-preview-${port}-${crypto.randomUUID()}.log`);
+  let logFd: number | undefined;
+  let stdio: ['ignore', number, number] | 'ignore' = 'ignore';
+  try {
+    logFd = openSync(startupLog, 'w');
+    stdio = ['ignore', logFd, logFd];
+  } catch {
+    stdio = 'ignore';
+  }
+
+  let child;
+  try {
+    child = spawn(
+      process.execPath,
+      ['--experimental-strip-types', path.join(pluginRoot, 'server.ts')],
+      {
+        cwd: pluginRoot,
+        detached: background,
+        stdio,
+        env,
       },
-    },
-  );
+    );
+  } finally {
+    if (logFd !== undefined) {
+      try {
+        closeSync(logFd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+  }
 
   child.on('error', (err) => {
     message = err.message;
@@ -149,9 +204,27 @@ async function launch(port: number, directory: string, _log?: string, background
   return {
     pid: child.pid,
     alive: () => !closed,
-    error: () => message,
+    error: () => {
+      if (message) return message;
+      try {
+        const output = readFileSync(startupLog, 'utf8').trim();
+        if (output) {
+          return output.length > 2000 ? output.slice(-2000) : output;
+        }
+      } catch {
+        // Ignore missing or unreadable startup log
+      }
+      return '';
+    },
     stop: () => {
       if (!closed) child.kill('SIGTERM');
+      if (ownLog) {
+        try {
+          unlinkSync(startupLog);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
     },
   };
 }
@@ -160,7 +233,7 @@ const defaultRuntime: PreviewRuntime = {
   probe,
   launch,
   wait: () => new Promise((resolve) => setTimeout(resolve, 150)),
-  attempts: 10,
+  attempts: 60,
 };
 
 function initialPort(): number {
