@@ -130,6 +130,7 @@ export function buildLaunchEnv(
       'postgresql://openmotion:openmotion_local_dev@127.0.0.1:5432/openmotion',
     REDIS_URL: baseEnv.REDIS_URL || 'redis://127.0.0.1:6379',
     AUTH_MODE: baseEnv.AUTH_MODE || 'dev',
+    LOG_LEVEL: baseEnv.LOG_LEVEL || 'warn',
     BIND_HOST: '127.0.0.1',
     ...baseEnv,
     ...(gatewayMode ? { MODEL_GATEWAY_MODE: gatewayMode } : {}),
@@ -157,11 +158,11 @@ export async function launch(
 
   const ownLog = !logPath;
   const startupLog =
-    logPath || path.join(os.tmpdir(), `openmotion-preview-${port}-${crypto.randomUUID()}.log`);
+    logPath || path.join(os.tmpdir(), `openmotion-preview-${port}.log`);
   let logFd: number | undefined;
   let stdio: ['ignore', number, number] | 'ignore' = 'ignore';
   try {
-    logFd = openSync(startupLog, 'w');
+    logFd = openSync(startupLog, 'w', 0o600);
     stdio = ['ignore', logFd, logFd];
   } catch {
     stdio = 'ignore';
